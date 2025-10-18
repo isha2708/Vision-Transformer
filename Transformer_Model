@@ -1,0 +1,361 @@
+import os, shutil, random, time, gc
+from pathlib import Path
+from collections import Counter, defaultdict
+from datetime import timedelta
+import numpy as np
+import pandas as pd
+import cv2
+from tqdm import tqdm
+from sklearn.preprocessing import LabelEncoder, QuantileTransformer
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torch.optim as optim
+from torch import amp
+from torch.utils.data import Dataset, DataLoader
+from torchvision import transforms
+
+# ---------------- CONFIG ----------------
+DEBUG_MODE = False   # set True for a very quick run (reduce epochs & subset sizes)
+SEED = 42
+random.seed(SEED); np.random.seed(SEED); torch.manual_seed(SEED)
+if torch.cuda.is_available(): torch.cuda.manual_seed_all(SEED)
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+try:
+    gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
+except Exception:
+    gpu_name = "Unknown"
+print(f"✅ Using device: {device} | GPU: {gpu_name}")
+
+# Paths
+src_root = r"C:\Edge-IIoT\Attack traffic"   # change if needed
+local_csv_dir = "./edge_iiot_csvs"
+out_img_dir = "./edge_images"
+os.makedirs(local_csv_dir, exist_ok=True)
+os.makedirs(out_img_dir, exist_ok=True)
+
+# ---------------- 1) Copy CSVs ----------------
+csv_paths = []
+for root, _, files in os.walk(src_root):
+    for f in files:
+        if f.lower().endswith(".csv"):
+            src = os.path.join(root, f)
+            dst = os.path.join(local_csv_dir, f)
+            shutil.copy2(src, dst)
+            csv_paths.append(dst)
+if not csv_paths:
+    raise FileNotFoundError(f"No CSV files found in {src_root}")
+print(f"📂 Found & copied {len(csv_paths)} CSV files")
+
+# ---------------- 2) Load & Preprocess CSVs ----------------
+def try_find_label_col(df):
+    for cand in ['Label','label','attack','Attack','Class','class','type']:
+        if cand in df.columns:
+            return cand
+    return None
+
+dfs = []
+for p in tqdm(csv_paths, desc="📖 Reading CSVs"):
+    df = pd.read_csv(p, low_memory=False)
+    label_col = try_find_label_col(df)
+    if label_col:
+        df['__inferred_label'] = df[label_col].astype(str)
+    else:
+        df['__inferred_label'] = Path(p).stem.split('_')[0]
+    dfs.append(df)
+
+big = pd.concat(dfs, ignore_index=True, sort=False)
+print("Total rows:", len(big))
+print("Label distribution:", Counter(big['__inferred_label']).most_common())
+
+# Drop irrelevant columns if present
+drop_cols = ['frame.time', 'ip.dst_host', 'ip.src_host', 'timestamp', 'frame.time_epoch', 'flow_id']
+big = big.drop(columns=[c for c in drop_cols if c in big.columns], errors='ignore')
+
+# Select numeric features
+reserved = {'__inferred_label'}
+features = [c for c in big.columns if c not in reserved and big[c].dtype != 'object']
+
+# Force numeric and fill NaNs with median
+for col in features:
+    big[col] = pd.to_numeric(big[col], errors='coerce')
+    big[col] = big[col].fillna(big[col].median())
+
+# Quantile normalize -> [0,255]
+X = big[features].astype(np.float64).values
+n_quantiles = min(1000, X.shape[0])
+QT = QuantileTransformer(n_quantiles=n_quantiles, output_distribution='uniform', random_state=SEED)
+X_q = QT.fit_transform(X)
+big[features] = np.clip((X_q * 255.0).round(), 0, 255).astype(np.uint8)
+
+# ---------------- 3) Convert to images (same block mapping) ----------------
+F = len(features)
+block_rows = F * 3
+n_rows = big.shape[0]
+expected_per_block = F * F * 3
+n_blocks = (n_rows + block_rows - 1) // block_rows
+
+images_meta = []
+for i in tqdm(range(n_blocks), desc="🖼 Generating images"):
+    start, end = i * block_rows, (i + 1) * block_rows
+    slice_arr = big.iloc[start:min(end, n_rows)][features].values.astype(np.uint8)
+    if end > n_rows:
+        slice_arr = np.vstack([slice_arr, np.zeros((end - n_rows, F), dtype=np.uint8)])
+    flat = slice_arr.flatten()
+    if flat.size < expected_per_block:
+        flat = np.pad(flat, (0, expected_per_block - flat.size))
+    ch1 = flat[0:F*F].reshape((F, F))
+    ch2 = flat[F*F:2*F*F].reshape((F, F))
+    ch3 = flat[2*F*F:3*F*F].reshape((F, F))
+    img = np.stack([ch1, ch2, ch3], axis=2)
+
+    label = Counter(big['__inferred_label'].iloc[start:min(end, n_rows)]).most_common(1)[0][0]
+    label_dir = os.path.join(out_img_dir, str(label))
+    os.makedirs(label_dir, exist_ok=True)
+    img_path = os.path.join(label_dir, f"block_{i:07d}.png")
+    # write as BGR via OpenCV
+    cv2.imwrite(img_path, cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+    images_meta.append((img_path, label))
+
+print(f"Generated {len(images_meta)} image blocks under {out_img_dir}")
+
+# ---------------- 4) Label encoding & splits ----------------
+labels_all = [m[1] for m in images_meta]
+label_encoder = LabelEncoder()
+label_encoder.fit(labels_all)
+num_classes = len(label_encoder.classes_)
+meta_numeric = [(p, int(label_encoder.transform([l])[0])) for p, l in images_meta]
+
+# Train/val/test stratified split
+all_labels_numeric = [m[1] for m in meta_numeric]
+train_meta, test_meta = train_test_split(meta_numeric, test_size=0.2, stratify=all_labels_numeric, random_state=SEED)
+train_meta, val_meta = train_test_split(train_meta, test_size=0.125, stratify=[m[1] for m in train_meta], random_state=SEED)
+
+# If debugging, reduce sizes
+if DEBUG_MODE:
+    train_meta = train_meta[:2000]
+    val_meta = val_meta[:500]
+    test_meta = test_meta[:500]
+
+print(f"Train/Val/Test sizes: {len(train_meta)}/{len(val_meta)}/{len(test_meta)} | Classes: {num_classes}")
+
+
+# ---------------- 5) Dataset & Dataloaders with Resize ----------------
+IMG_SIZE = 224
+BATCH_SIZE = 32
+EPOCHS = 30
+NUM_WORKERS = 0  # set 0 on Windows if you get issues
+
+transform_train = transforms.Compose([
+    transforms.ToPILImage(),
+    transforms.Resize((IMG_SIZE, IMG_SIZE)),
+    transforms.ToTensor()
+])
+transform_eval = transforms.Compose([
+    transforms.ToPILImage(),
+    transforms.Resize((IMG_SIZE, IMG_SIZE)),
+    transforms.ToTensor()
+])
+
+class EdgeImageDataset(Dataset):
+    def __init__(self, meta, transform=None):
+        self.meta = meta
+        self.transform = transform
+    def __len__(self):
+        return len(self.meta)
+    def __getitem__(self, idx):
+        path, label = self.meta[idx]
+        img = cv2.imread(path)
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        if self.transform:
+            img = self.transform(img)
+        return img, label
+
+train_loader = DataLoader(EdgeImageDataset(train_meta, transform_train), batch_size=BATCH_SIZE, shuffle=True, num_workers=NUM_WORKERS, pin_memory=True)
+val_loader   = DataLoader(EdgeImageDataset(val_meta, transform_eval), batch_size=BATCH_SIZE, shuffle=False, num_workers=NUM_WORKERS, pin_memory=True)
+test_loader  = DataLoader(EdgeImageDataset(test_meta, transform_eval), batch_size=BATCH_SIZE, shuffle=False, num_workers=NUM_WORKERS, pin_memory=True)
+
+
+# ---------------- 6) Adaptive PatchEmbedding + ViT (robust pos-embed) ----------------
+class PatchEmbedding(nn.Module):
+    def __init__(self, img_size=224, target_num_patches=64, in_ch=3, embed_dim=64):
+        super().__init__()
+        approx_patch_size = int(round((img_size * img_size / target_num_patches) ** 0.5))
+        self.patch_size = max(4, approx_patch_size)
+        self.img_size = img_size
+        self.in_ch = in_ch
+        self.embed_dim = embed_dim
+        self.num_patches = (img_size // self.patch_size) ** 2
+        self.proj = nn.Conv2d(in_ch, embed_dim, kernel_size=self.patch_size, stride=self.patch_size)
+    def forward(self, x):
+        # x: (B, C, H, W)
+        x = self.proj(x)                  # (B, embed_dim, Hc, Wc)
+        B, C, Hc, Wc = x.shape
+        x = x.flatten(2).transpose(1, 2)  # (B, N_dyn, embed_dim)
+        return x, (Hc, Wc)
+
+class SimpleViT(nn.Module):
+    def __init__(self, img_size=224, target_num_patches=64, in_ch=3, embed_dim=64,
+                 num_heads=2, transformer_layers=1, mlp_head_units=[2048,1024],
+                 num_classes=2, dropout=0.1):
+        super().__init__()
+        self.patch_embed = PatchEmbedding(img_size=img_size, target_num_patches=target_num_patches,
+                                          in_ch=in_ch, embed_dim=embed_dim)
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
+        # pos_embed initialised for reference grid
+        self.pos_embed = nn.Parameter(torch.randn(1, 1 + self.patch_embed.num_patches, embed_dim))
+        encoder_layer = nn.TransformerEncoderLayer(d_model=embed_dim, nhead=num_heads,
+                                                   dim_feedforward=embed_dim*4, dropout=dropout,
+                                                   activation='gelu', batch_first=True)
+        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=transformer_layers)
+        self.mlp = nn.Sequential(
+            nn.Linear(embed_dim, mlp_head_units[0]), nn.GELU(), nn.Dropout(dropout),
+            nn.Linear(mlp_head_units[0], mlp_head_units[1]), nn.GELU(), nn.Dropout(dropout),
+            nn.Linear(mlp_head_units[1], num_classes)
+        )
+
+    def _resize_pos_embed(self, pos_embed, old_grid, new_grid):
+        # pos_embed: (1, 1 + old_N, C)
+        cls_tok = pos_embed[:, :1, :]        # (1,1,C)
+        grid_tok = pos_embed[:, 1:, :]       # (1, old_N, C)
+        B, old_N, C = grid_tok.shape
+        H_old, W_old = old_grid
+        H_new, W_new = new_grid
+        grid_tok = grid_tok.transpose(1, 2).reshape(1, C, H_old, W_old)
+        grid_tok_resized = F.interpolate(grid_tok, size=(H_new, W_new), mode='bilinear', align_corners=False)
+        grid_tok_resized = grid_tok_resized.reshape(1, C, H_new * W_new).transpose(1, 2)
+        new_pos = torch.cat([cls_tok, grid_tok_resized], dim=1)
+        return new_pos
+
+    def forward(self, x):
+        B = x.shape[0]
+        x_patches, (Hc, Wc) = self.patch_embed(x)      # (B, N_dyn, embed_dim)
+        N_dyn = x_patches.shape[1]
+        cls_tokens = self.cls_token.expand(B, -1, -1)
+        x_cat = torch.cat((cls_tokens, x_patches), dim=1)  # (B, 1+N_dyn, embed_dim)
+
+        if self.pos_embed.shape[1] != x_cat.shape[1]:
+            # infer old and new grids
+            old_N = self.patch_embed.num_patches
+            old_side = int(round(old_N ** 0.5))
+            new_side = int(round(N_dyn ** 0.5))
+            new_grid = (Hc, Wc) if (Hc * Wc == N_dyn) else (new_side, new_side)
+            old_grid = (old_side, old_side)
+            pos_embed_resized = self._resize_pos_embed(self.pos_embed, old_grid, new_grid).to(x.device)
+        else:
+            pos_embed_resized = self.pos_embed.to(x.device)
+
+        x_cat = x_cat + pos_embed_resized
+        x = self.transformer(x_cat)
+        out = self.mlp(x[:, 0])
+        return out
+
+
+# ---------------- 7) Instantiate model ----------------
+TARGET_NUM_PATCHES = 64   # tune (36/49/64) for speed/accuracy tradeoff
+EMBED_DIM = 64
+model = SimpleViT(img_size=IMG_SIZE, target_num_patches=TARGET_NUM_PATCHES,
+                  in_ch=3, embed_dim=EMBED_DIM, num_heads=2, transformer_layers=1,
+                  mlp_head_units=[2048,1024], num_classes=num_classes, dropout=0.1).to(device)
+print(f"Model ready. Patch size(init)={model.patch_embed.patch_size}, init_num_patches={model.patch_embed.num_patches}")
+
+# ---------------- 8) Training ----------------
+# use class weights for imbalance (recommended)
+tr_labels = [y for _, y in train_meta]
+cnt = Counter(tr_labels)
+total = sum(cnt.values())
+weights = torch.tensor([total / (len(cnt) * cnt[c]) for c in range(len(cnt))], dtype=torch.float32, device=device)
+criterion = nn.CrossEntropyLoss(weight=weights)
+optimizer = optim.AdamW(model.parameters(), lr=0.001, weight_decay=1e-4)
+scaler = amp.GradScaler('cuda') if torch.cuda.is_available() else None
+
+history = {"train_acc": [], "val_acc": []}
+best_val_acc = 0.0
+t0 = time.time()
+for epoch in range(1, EPOCHS + 1):
+    epoch_start = time.time()
+    model.train()
+    preds_all, labels_all = [], []
+    train_bar = tqdm(train_loader, desc=f"Epoch {epoch}/{EPOCHS} [Train]")
+    for imgs, labs in train_bar:
+        imgs = imgs.to(device)  # already (B, C, H, W)
+        labs = labs.long().to(device)
+        optimizer.zero_grad()
+        if scaler:
+            with amp.autocast('cuda'):
+                logits = model(imgs)
+                loss = criterion(logits, labs)
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            logits = model(imgs)
+            loss = criterion(logits, labs)
+            loss.backward()
+            optimizer.step()
+        preds_all.extend(logits.argmax(1).detach().cpu().numpy())
+        labels_all.extend(labs.detach().cpu().numpy())
+
+        # keep loop postfix small
+        train_bar.set_postfix({"loss": f"{loss.item():.4f}", "acc_sofar": f"{accuracy_score(labels_all, preds_all):.4f}"})
+
+    train_acc = accuracy_score(labels_all, preds_all)
+    history["train_acc"].append(train_acc)
+
+    # Validation
+    model.eval()
+    v_preds, v_labels = [], []
+    with torch.no_grad():
+        for imgs, labs in val_loader:
+            imgs = imgs.to(device)
+            labs = labs.long().to(device)
+            logits = model(imgs)
+            v_preds.extend(logits.argmax(1).detach().cpu().numpy())
+            v_labels.extend(labs.detach().cpu().numpy())
+    val_acc = accuracy_score(v_labels, v_preds)
+    history["val_acc"].append(val_acc)
+
+    epoch_time = time.time() - epoch_start
+    print(f"Epoch {epoch}: Train Acc={train_acc:.4f}, Val Acc={val_acc:.4f}, Time={timedelta(seconds=int(epoch_time))}")
+    if val_acc > best_val_acc:
+        best_val_acc = val_acc
+        torch.save(model.state_dict(), "best_model.pth")
+        print("✅ Saved new best model!")
+
+total_time = time.time() - t0
+print("Total training time:", timedelta(seconds=int(total_time)))
+
+# ---------------- 9) Test evaluation & reports ----------------
+model.load_state_dict(torch.load("best_model.pth", map_location=device))
+model.to(device)
+model.eval()
+preds, labels = [], []
+with torch.no_grad():
+    for imgs, labs in tqdm(test_loader, desc="Testing"):
+        imgs = imgs.to(device)
+        logits = model(imgs)
+        preds.extend(logits.argmax(1).detach().cpu().numpy())
+        labels.extend(labs.numpy())
+
+print("\nClassification Report:\n")
+print(classification_report(labels, preds, target_names=label_encoder.classes_, digits=4))
+
+cm = confusion_matrix(labels, preds)
+plt.figure(figsize=(12, 10))
+sns.heatmap(cm, annot=True, fmt='d', xticklabels=label_encoder.classes_, yticklabels=label_encoder.classes_, cmap='Blues')
+plt.xlabel("Predicted"); plt.ylabel("True"); plt.title("Confusion Matrix")
+plt.show()
+
+# Accuracy curves
+plt.figure()
+plt.plot(history["train_acc"], label="train_acc")
+plt.plot(history["val_acc"], label="val_acc")
+plt.xlabel("Epoch"); plt.ylabel("Accuracy"); plt.legend(); plt.title("Accuracy curves")
+plt.show()
+
+
